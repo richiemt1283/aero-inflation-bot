@@ -5,6 +5,8 @@ on:
     # Checks daily at 14:07 UTC (08:07 Mexico City). Reports every Monday; if GitHub
     # skips Monday, the next day catches up (7.5+ days since last report).
     - cron: "7 14 * * *"
+    - cron: "37 17 * * 1"
+    - cron: "17 21 * * 1"
   workflow_dispatch: {}
 
 permissions:
