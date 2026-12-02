@@ -335,6 +335,11 @@ def _extract_rsc_launch(html: str) -> dict | None:
     import re
     chunks = re.findall(r'self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)', html)
     raw = "".join(json.loads(c) for c in chunks) if chunks else html
+    try:
+        SHARE_INFO.clear()
+        SHARE_INFO.update(_compute_share(_extract_share_block(raw)) or {})
+    except Exception as e:
+        print(f"[share] {e}")
     for key in ('"aeroLaunch"', '"launch"'):
         pos = 0
         while (at := raw.find(key, pos)) != -1:
@@ -356,6 +361,97 @@ def _extract_rsc_launch(html: str) -> dict | None:
                             return obj
                         break
     return None
+
+
+SHARE_INFO: dict = {}
+SHARE_CHAINS = ["base", "ethereum", "robinhood", "arbitrum"]
+
+
+def _balanced(raw: str, start: int) -> str | None:
+    depth = 0
+    for k in range(start, len(raw)):
+        if raw[k] == "{":
+            depth += 1
+        elif raw[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return raw[start:k + 1]
+    return None
+
+
+def _extract_share_block(raw: str) -> dict | None:
+    """The dashboard's "global" block: days + byChain{chain:{aero,legacy,total}} + venues."""
+    pos = 0
+    while (at := raw.find('"global":{', pos)) != -1:
+        pos = at + 1
+        txt = _balanced(raw, raw.find("{", at))
+        if not txt:
+            continue
+        try:
+            obj = json.loads(txt)
+        except ValueError:
+            continue
+        bc = obj.get("byChain") if isinstance(obj, dict) else None
+        if isinstance(obj.get("days"), list) and isinstance(bc, dict) and \
+                any(isinstance(v, dict) and "total" in v for v in bc.values()):
+            return obj
+    return None
+
+
+def _compute_share(g: dict | None) -> dict | None:
+    """7-day volume share (Aero + legacy) vs the prior 7 days, globally and per chain; Uniswap global."""
+    if not g:
+        return None
+    days = g["days"]
+    n = len(days)
+    if n < 14:
+        return None
+    today = datetime.now(timezone.utc).date().isoformat()
+    end = n - 1 if days[-1] >= today else n  # drop a partial "today"
+    w2, w1 = (end - 7, end), (end - 14, end - 7)
+
+    def sh(lo, hi, chain=None):
+        a = t = 0.0
+        for c, o in g["byChain"].items():
+            if chain and c != chain:
+                continue
+            for i in range(lo, hi):
+                a += (o.get("aero") or [0] * n)[i] or 0
+                a += (o.get("legacy") or [0] * n)[i] or 0
+                t += (o.get("total") or [0] * n)[i] or 0
+        return a / t if t else None
+
+    def venue(key, lo, hi):
+        v = next((x for x in g.get("venues") or [] if x.get("key") == key), None)
+        if not v:
+            return None
+        tot = sum((o.get("total") or [0] * n)[i] or 0 for o in g["byChain"].values() for i in range(lo, hi))
+        return sum(v["volume"][i] or 0 for i in range(lo, hi)) / tot if tot else None
+
+    out = {"through": days[end - 1], "global": (sh(*w2), sh(*w1)),
+           "uniswap": (venue("uniswap", *w2), venue("uniswap", *w1)), "chains": {}}
+    for c in SHARE_CHAINS:
+        if c in g["byChain"]:
+            out["chains"][c] = (sh(*w2, c), sh(*w1, c))
+    return out
+
+
+def share_lines() -> list[str]:
+    s = SHARE_INFO
+    if not s or not s.get("global") or s["global"][0] is None:
+        return []
+
+    def fmt(pair):
+        now, prev = pair
+        if now is None:
+            return "n/a"
+        d = "" if prev is None else f" ({(now - prev) * 100:+.1f}pp)"
+        return f"`{now * 100:.1f}%`{d}"
+
+    out = ["", f"*DEX volume share (7d, through {s['through']})*",
+           f"  Aero global: {fmt(s['global'])}" + (f" · Uniswap {fmt(s['uniswap'])}" if s.get("uniswap") and s["uniswap"][0] is not None else "")]
+    out.append("  " + " · ".join(f"{c.capitalize()} {fmt(v)}" for c, v in s["chains"].items()))
+    return out
 
 
 def _find_launch(node, depth: int = 0):
@@ -654,6 +750,7 @@ def build_report(history: list[Snapshot], cur: Snapshot, new_excluded: float = 0
                      "use the Emissions section below._")
     lines += valuation_lines(cur, None if frozen else headline)
     lines += emissions_lines(em, cur)
+    lines += share_lines()
     if cur.foundation_balance is not None:
         share = cur.foundation_balance / cur.econ if cur.econ else 0
         lines.append(f"Foundation wallet: `{cur.foundation_balance:,.0f}` ({share * 100:.2f}% of supply)")
