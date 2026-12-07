@@ -491,7 +491,20 @@ def _parse_launch_json(data: dict) -> dict | None:
         per_chain[c] = {"emissions": cav("emissions"), "rewards": cav("voting_rewards"),
                         "fees": cav("fees"), "volume": cav("volume")}
     fees_by_chain = {c: sum(v["fees"][i] for i in idx) for c, v in (L.get("byChain") or {}).items() if v.get("fees")}
+
+    def med_ratio(src):
+        em_, rw_ = src.get("emissions") or [], src.get("voting_rewards") or []
+        rs = sorted(rw_[i] / em_[i] for i in idx
+                    if i < len(em_) and i < len(rw_) and em_[i] and rw_[i] is not None)
+        if not rs:
+            return None
+        m = len(rs) // 2
+        return rs[m] if len(rs) % 2 else (rs[m - 1] + rs[m]) / 2
+
+    for c, v in (L.get("byChain") or {}).items():
+        per_chain[c]["median_ratio"] = med_ratio(v)
     return {
+        "median_ratio": med_ratio(vals),
         "source": "dromos launch json", "latest": days[last], "n_days": len(idx),
         "usd_per_day": avg("emissions"), "aero_per_day": None,
         "rewards_per_day": avg("voting_rewards"), "fees_per_day": avg("fees"),
@@ -823,9 +836,15 @@ def emissions_lines(em: dict | None, cur: Snapshot) -> list[str]:
     if em.get("rewards_per_day"):
         out.append(f"  Staker rewards/day (Aero v3): `${em['rewards_per_day']:,.0f}`")
     if usd and rew:
-        ratio = rew / usd
+        avg_ratio = rew / usd
+        ratio = em.get("median_ratio") or avg_ratio
         tag = "🔴 stakers losing" if ratio < 0.5 else "🟡 stakers positive" if ratio < 0.83 else "🟢 caps binding" if ratio < 1 else "🟢 revenue covers dilution"
-        out.append(f"  Rewards / emissions: `{ratio:.2f}x`  {tag}")
+        if em.get("median_ratio"):
+            out.append(f"  Rewards / emissions (median day): `{ratio:.2f}x`  {tag}")
+            note = "  ⚠️ spike in window" if abs(avg_ratio - ratio) >= 0.10 else ""
+            out.append(f"  7-day average: `{avg_ratio:.2f}x`{note}")
+        else:
+            out.append(f"  Rewards / emissions: `{ratio:.2f}x`  {tag}")
         if infl is not None:
             out.append(f"  Staker net (gross − emissions infl.): `{pct((rew * 365) / (STAKED_SHARE * cur.econ * cur.price) - infl)}`")
     ch = em.get("chains") or {}
@@ -840,11 +859,11 @@ def emissions_lines(em: dict | None, cur: Snapshot) -> list[str]:
     focus = [c for c in FOCUS_CHAINS if c in pc]
     if focus:
         out.append("")
-        out.append("*Per chain (avg/day)*")
+        out.append("*Per chain (avg/day; ratio = median day)*")
         for c in focus:
             d = pc[c]
             e, r = d.get("emissions") or 0, d.get("rewards") or 0
-            ratio = r / e if e else None
+            ratio = d.get("median_ratio") or (r / e if e else None)
             tag = "" if ratio is None else ("🔴" if ratio < 0.5 else "🟡" if ratio < 0.83 else "🟢")
             share = f"{e / tot_em:.0%}" if tot_em else "n/a"
             vol = d.get("volume")
